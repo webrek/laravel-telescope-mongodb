@@ -134,7 +134,6 @@ class MongoDbEntriesRepositoryUnitTest extends TestCase
         $repo = $this->repository();
         $reflection = new ReflectionClass($repo);
         $method = $reflection->getMethod('toEntryResult');
-        $method->setAccessible(true);
 
         return $method->invoke($repo, $document);
     }
@@ -147,7 +146,6 @@ class MongoDbEntriesRepositoryUnitTest extends TestCase
         $repo = $this->repository();
         $reflection = new ReflectionClass($repo);
         $method = $reflection->getMethod('buildFilter');
-        $method->setAccessible(true);
 
         return $method->invoke($repo, $type, $options);
     }

@@ -56,4 +56,4 @@ jobs:
         env:
           TELESCOPE_MONGODB_TEST_DSN: mongodb://127.0.0.1:27017
           TELESCOPE_MONGODB_TEST_DATABASE: telescope_mongodb_ci
-        run: vendor/bin/phpunit --colors=always
+        run: vendor/bin/phpunit --colors=always --display-deprecations
