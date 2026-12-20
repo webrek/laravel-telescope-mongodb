@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Scope lazy index checks to the MongoDB manager, database and entry collection, with monitoring-collection coverage and the latest TTL configuration. Enabling auto-create after an earlier disabled write and changing a TTL back to a previous value now trigger the required index checks.
+- Replace monitoring read-then-insert logic with atomic upserts against the unique tag index. Clearing the repository also invalidates already loaded monitoring tags.
+- Insert exception batches before reconciling family visibility, hide only older ObjectIds, and update occurrence totals with `$max`, so interleaved writers converge without reactivating older representatives or decreasing a newer count.
+- Validate the SQL source tables before an explicit destination truncate. SQL migration uses insert-only upserts by UUID/tag, making repeated and resumed imports preserve already stored records.
+
+### Added
+
+- MongoDB-backed regressions for multiple databases/collections, index enablement and TTL round trips, interleaved monitoring/exception writes, loaded-tag clearing, resumable SQL import, dry runs, and failed source preflight with truncate.
+
 ## [1.3.0] - 2026-06-16
 
 ### Added

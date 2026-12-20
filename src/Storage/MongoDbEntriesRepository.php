@@ -21,6 +21,7 @@ use MongoDB\BSON\UTCDateTime;
 use MongoDB\Collection as MongoCollection;
 use MongoDB\Database;
 use MongoDB\Driver\Exception\InvalidArgumentException as MongoInvalidArgumentException;
+use MongoDB\Driver\Manager;
 use MongoDB\Driver\WriteConcern;
 
 class MongoDbEntriesRepository implements ClearableRepository, Contract, PrunableRepository, TerminableRepository
@@ -38,11 +39,12 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
     protected bool $monitoredTagsLoaded = false;
 
     /**
-     * Whether the lazy index check already ran in this process. Static so a
-     * single PHP worker performs the check once across requests rather than on
-     * every write.
+     * Latest index configuration attempted for each database/entry collection.
+     * Workers may serve more than one database in the same process.
+     *
+     * @var \WeakMap<Manager, array<string, array{ttl: int|null, monitoring: array<string, true>}>>|null
      */
-    protected static bool $indexesEnsured = false;
+    protected static ?\WeakMap $indexesEnsured = null;
 
     public function __construct(
         protected string $connection,
@@ -186,17 +188,20 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
     {
         $this->ensureIndexes();
 
-        $existing = $this->monitoring();
+        $tags = array_values(array_unique($tags));
 
-        $new = array_values(array_diff(array_unique($tags), $existing));
-
-        if ($new === []) {
+        if ($tags === []) {
             return;
         }
 
-        $this->monitoringStore()->insertMany(
-            array_map(fn (string $tag): array => ['tag' => $tag], $new),
-        );
+        $this->monitoringStore()->bulkWrite(array_map(
+            fn (string $tag): array => ['updateOne' => [
+                ['tag' => $tag],
+                ['$setOnInsert' => ['tag' => $tag]],
+                ['upsert' => true],
+            ]],
+            $tags,
+        ));
 
         $this->monitoredTagsLoaded = false;
     }
@@ -212,6 +217,7 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
     {
         $this->entries()->deleteMany([]);
         $this->monitoringStore()->deleteMany([]);
+        $this->terminate();
     }
 
     public function prune(DateTimeInterface $before, $keepExceptions = false): int
@@ -304,50 +310,64 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
             return;
         }
 
-        [$withHash, $withoutHash] = $exceptions->partition(
-            fn (IncomingEntry $entry) => (bool) $entry->familyHash(),
-        );
+        $hashes = $exceptions->map(fn (IncomingEntry $entry) => $entry->familyHash())
+            ->filter()->unique()->values()->all();
+        $counts = $this->countExistingExceptionsByFamily($hashes);
+
+        $documents = $exceptions->map(function (IncomingEntry $entry) use (&$counts): array {
+            $document = $this->toDocument($entry);
+            $hash = $entry->familyHash();
+            $document['content']['occurrences'] = $hash ? ($counts[$hash] = ($counts[$hash] ?? 0) + 1) : 1;
+
+            return $document;
+        });
+
+        // Insert first. A late writer must never re-activate an older entry
+        // after another writer has already hidden it.
+        $this->entries()->bulkWrite($documents->map(
+            fn (array $document): array => ['insertOne' => [$document]],
+        )->values()->all());
+
+        $this->reconcileExceptionFamilies($hashes);
+    }
+
+    /**
+     * Reconcile visible representatives after inserts. Cleanup only hides
+     * older entries; it never makes a previously hidden entry visible again.
+     * Concurrent writers converge on the greatest ObjectId in each family.
+     *
+     * @param  array<int, string>  $hashes
+     */
+    protected function reconcileExceptionFamilies(array $hashes): void
+    {
+        if ($hashes === []) {
+            return;
+        }
+
+        $families = $this->entries()->aggregate([
+            ['$match' => ['type' => EntryType::EXCEPTION, 'family_hash' => ['$in' => $hashes]]],
+            ['$group' => [
+                '_id' => '$family_hash',
+                'latest' => ['$max' => '$_id'],
+                'occurrences' => ['$sum' => 1],
+            ]],
+        ], self::ARRAY_TYPE_MAP);
 
         $operations = [];
 
-        foreach ($withoutHash as $exception) {
-            /** @var IncomingEntry $exception */
-            $document = $this->toDocument($exception);
-            $document['content']['occurrences'] = 1;
-            $operations[] = ['insertOne' => [$document]];
-        }
-
-        if ($withHash->isNotEmpty()) {
-            $byHash = $withHash->groupBy(fn (IncomingEntry $entry) => $entry->familyHash());
-            $existingCounts = $this->countExistingExceptionsByFamily(array_keys($byHash->all()));
-
-            foreach ($byHash as $hash => $group) {
-                /** @var Collection<int, IncomingEntry> $group */
-                $operations[] = [
-                    'updateMany' => [
-                        [
-                            'type' => EntryType::EXCEPTION,
-                            'family_hash' => $hash,
-                            'should_display_on_index' => true,
-                        ],
-                        ['$set' => ['should_display_on_index' => false]],
-                    ],
-                ];
-
-                $baseCount = $existingCounts[$hash] ?? 0;
-                $lastIndex = $group->count() - 1;
-
-                foreach ($group->values() as $i => $exception) {
-                    $document = $this->toDocument($exception);
-                    $document['content']['occurrences'] = $baseCount + $i + 1;
-                    $document['should_display_on_index'] = ($i === $lastIndex);
-                    $operations[] = ['insertOne' => [$document]];
-                }
-            }
+        foreach ($families as $family) {
+            $operations[] = ['updateMany' => [
+                ['type' => EntryType::EXCEPTION, 'family_hash' => $family['_id'], '_id' => ['$lt' => $family['latest']]],
+                ['$set' => ['should_display_on_index' => false]],
+            ]];
+            $operations[] = ['updateOne' => [
+                ['_id' => $family['latest']],
+                ['$max' => ['content.occurrences' => (int) $family['occurrences']]],
+            ]];
         }
 
         if ($operations !== []) {
-            $this->entries()->bulkWrite($operations, ['ordered' => true]);
+            $this->entries()->bulkWrite($operations);
         }
     }
 
@@ -361,15 +381,11 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
             return [];
         }
 
-        $cursor = $this->entries()->aggregate(
-            [
-                ['$match' => ['type' => EntryType::EXCEPTION, 'family_hash' => ['$in' => array_values($hashes)]]],
-                ['$group' => ['_id' => '$family_hash', 'n' => ['$sum' => 1]]],
-            ],
-            self::ARRAY_TYPE_MAP,
-        );
-
         $counts = [];
+        $cursor = $this->entries()->aggregate([
+            ['$match' => ['type' => EntryType::EXCEPTION, 'family_hash' => ['$in' => $hashes]]],
+            ['$group' => ['_id' => '$family_hash', 'n' => ['$sum' => 1]]],
+        ], self::ARRAY_TYPE_MAP);
 
         foreach ($cursor as $row) {
             $counts[(string) $row['_id']] = (int) $row['n'];
@@ -428,33 +444,43 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
     /**
      * Lazily create the driver's indexes on the first write.
      *
-     * Runs once per process and only when indexes.auto_create is enabled. Any
+     * Runs per database/collection and on TTL changes when auto_create is enabled. Any
      * failure is swallowed: index maintenance must never break a Telescope
      * write, and the doctor/sync-indexes commands surface and repair gaps.
      */
     protected function ensureIndexes(): void
     {
-        if (static::$indexesEnsured) {
-            return;
-        }
-
-        // Set the guard before doing any work so a failure does not retry on
-        // every subsequent write within this process.
-        static::$indexesEnsured = true;
-
         if (! (bool) config('telescope-mongodb.indexes.auto_create', true)) {
             return;
         }
 
         try {
-            IndexManager::ensure(
-                $this->mongoDatabase(),
+            $database = $this->mongoDatabase();
+            $ttl = $this->ttlSeconds();
+            static::$indexesEnsured ??= new \WeakMap;
+            $manager = $database->getManager();
+            $scopes = static::$indexesEnsured[$manager] ?? [];
+            $scope = serialize([
+                $database->getDatabaseName(),
                 $this->entriesCollection,
-                $this->monitoringCollection,
-                $this->ttlSeconds(),
-            );
+            ]);
+
+            $previous = $scopes[$scope] ?? null;
+
+            if ($previous !== null && $previous['ttl'] === $ttl
+                && isset($previous['monitoring'][$this->monitoringCollection])) {
+                return;
+            }
+
+            // Avoid retrying a failed index operation on every write in the
+            // same scope. Other databases, collections and TTLs remain eligible.
+            $monitoring = $previous['monitoring'] ?? [];
+            $monitoring[$this->monitoringCollection] = true;
+            $scopes[$scope] = ['ttl' => $ttl, 'monitoring' => $monitoring];
+            static::$indexesEnsured[$manager] = $scopes;
+            IndexManager::ensure($database, $this->entriesCollection, $this->monitoringCollection, $ttl);
         } catch (\Throwable) {
-            // Intentionally ignored; see method docblock.
+            // Index failures must not prevent Telescope from writing entries.
         }
     }
 
@@ -470,7 +496,7 @@ class MongoDbEntriesRepository implements ClearableRepository, Contract, Prunabl
      */
     public static function clearIndexGuard(): void
     {
-        static::$indexesEnsured = false;
+        static::$indexesEnsured = null;
     }
 
     protected function entries(): MongoCollection

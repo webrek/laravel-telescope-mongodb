@@ -9,6 +9,7 @@ use MongoDB\BSON\ObjectId;
 use MongoDB\BSON\UTCDateTime;
 use MongoDB\Collection as MongoCollection;
 use MongoDB\Database;
+use TelescopeMongoDB\Driver\Storage\IndexManager;
 
 class MigrateFromSqlCommand extends Command
 {
@@ -45,6 +46,27 @@ class MigrateFromSqlCommand extends Command
         $entries = $database->selectCollection((string) config('telescope-mongodb.collections.entries'));
         $monitoring = $database->selectCollection((string) config('telescope-mongodb.collections.monitoring'));
 
+        // Validate the source before an explicit truncate can erase the target.
+        $source = DB::connection($sourceConnection);
+
+        if ($source->getDriverName() === 'mongodb'
+            || ! $source->getSchemaBuilder()->hasTable('telescope_entries')
+            || ! $source->getSchemaBuilder()->hasTable('telescope_entries_tags')) {
+            $this->components->error('The SQL source must contain telescope_entries and telescope_entries_tags. No destination data was changed.');
+
+            return self::FAILURE;
+        }
+
+        if (! $dryRun) {
+            $ttl = config('telescope-mongodb.indexes.ttl_seconds');
+            IndexManager::ensure(
+                $database,
+                (string) config('telescope-mongodb.collections.entries'),
+                (string) config('telescope-mongodb.collections.monitoring'),
+                is_numeric($ttl) && (int) $ttl > 0 ? (int) $ttl : null,
+            );
+        }
+
         if ($truncate && ! $dryRun) {
             $this->components->task('Truncating destination collections', function () use ($entries, $monitoring) {
                 $entries->deleteMany([]);
@@ -61,13 +83,13 @@ class MigrateFromSqlCommand extends Command
 
         if ($dryRun) {
             $this->components->info(sprintf(
-                'Dry run: would import %d entries and %d monitoring tags.',
+                'Dry run: would process %d entries and %d monitoring tags; existing records are preserved.',
                 $totalEntries,
                 $totalMonitoring,
             ));
         } else {
             $this->components->info(sprintf(
-                'Imported %d entries and %d monitoring tags.',
+                'Processed %d entries and %d monitoring tags; existing records were preserved.',
                 $totalEntries,
                 $totalMonitoring,
             ));
@@ -127,7 +149,14 @@ class MigrateFromSqlCommand extends Command
                 }
 
                 if (! $dryRun && $documents !== []) {
-                    $entries->insertMany($documents);
+                    $entries->bulkWrite(array_map(
+                        fn (array $document): array => ['updateOne' => [
+                            ['uuid' => $document['uuid']],
+                            ['$setOnInsert' => $document],
+                            ['upsert' => true],
+                        ]],
+                        $documents,
+                    ));
                 }
 
                 $imported += count($documents);
@@ -155,7 +184,14 @@ class MigrateFromSqlCommand extends Command
         }
 
         if (! $dryRun) {
-            $monitoring->insertMany(array_map(fn (string $tag): array => ['tag' => $tag], $tags));
+            $monitoring->bulkWrite(array_map(
+                fn (string $tag): array => ['updateOne' => [
+                    ['tag' => $tag],
+                    ['$setOnInsert' => ['tag' => $tag]],
+                    ['upsert' => true],
+                ]],
+                $tags,
+            ));
         }
 
         return count($tags);

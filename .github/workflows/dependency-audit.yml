@@ -1,0 +1,36 @@
+name: Dependency audit
+
+on:
+  pull_request:
+    paths:
+      - 'composer.json'
+      - 'composer.lock'
+      - '.github/workflows/**'
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP for dependency resolution
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+          extensions: mbstring, dom, xml, xmlreader, xmlwriter, simplexml, curl, fileinfo, tokenizer, pdo_sqlite, sqlite3, mongodb
+          coverage: none
+
+      - name: Resolve current allowed dependencies without installing code
+        # Libraries do not commit a lockfile. Audit a fresh allowed resolution;
+        # consumer applications must also audit their own committed lockfiles.
+        run: composer update --no-install --no-plugins --no-scripts --prefer-stable --no-interaction --no-progress
+
+      - name: Audit the resolved lockfile
+        run: composer audit --locked --no-plugins --no-scripts --no-interaction --format=plain
