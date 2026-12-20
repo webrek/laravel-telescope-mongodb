@@ -33,7 +33,7 @@ php artisan telescope-mongodb:migrate-from-sql --from=mysql
 
 Telescope ships with an Eloquent-backed storage layer that relies on JSON columns, joins to a tag pivot table, and an auto-increment `sequence`. None of that maps cleanly onto MongoDB, which is why Telescope has historically required a relational database alongside your Mongo workload.
 
-This package implements Telescope's `EntriesRepository`, `ClearableRepository`, `PrunableRepository`, and `TerminableRepository` contracts directly against MongoDB. Tags live on the entry document as an array, the `_id` ObjectId acts as the monotonic sequence, and indexes are managed for you.
+This package implements Telescope's `EntriesRepository`, `ClearableRepository`, `PrunableRepository`, and `TerminableRepository` contracts directly against MongoDB. Tags live on the entry document as an array, the `_id` ObjectId provides the pagination sequence, and indexes are managed for you.
 
 ## Why move Telescope off your primary database
 
@@ -152,8 +152,8 @@ return [
 
     'indexes' => [
         // When true, the driver ensures its indexes (including the TTL index)
-        // on the first write of each process, so a fresh deploy is self-healing
-        // even if you forget to run sync-indexes. Set false to manage indexes
+        // on the first write for each database/collection, and when the configured
+        // TTL changes. Run doctor/sync-indexes to verify deployment index state. Set false to manage indexes
         // exclusively through the artisan commands.
         'auto_create' => (bool) env('TELESCOPE_MONGODB_AUTO_INDEXES', true),
 
@@ -287,8 +287,60 @@ Exit code is `0` when everything is healthy and `1` if the connection or require
 MongoDB scales the `telescope_entries` collection naturally up to tens of millions of documents on a single node. Beyond that, the typical pattern is:
 
 1. Reduce TTL so the collection stays bounded.
-2. If you need long retention plus high write rate, shard on `{ _id: "hashed" }` — `_id` is monotonic but hashed sharding spreads the writes evenly while still giving you `_id`-based pagination.
+2. If you need long retention plus high write rate, shard on `{ _id: "hashed" }` — ObjectIds are roughly time ordered, while hashed sharding spreads the writes evenly while still giving you `_id`-based pagination.
 3. Move heavy `content` payloads (views, large request bodies) off the hot path by filtering them in Telescope's `filter` callback before they reach storage.
+
+## Upgrade and consistency notes
+
+Lazy index checks are scoped to the database and entry collection for each MongoDB
+manager, including each monitoring collection and the latest configured TTL.
+Turning `auto_create` on after writes while it was off still creates indexes.
+Changing TTL from one value to another and back also reconciles the index. An
+index-maintenance failure is still ignored by the logging path to preserve the
+existing availability behavior; that exact configuration is not retried on every
+write. Run `telescope-mongodb:doctor` and `telescope-mongodb:sync-indexes` after
+deployment. Monitoring/import uniqueness requires the `tag_unique` and
+`uuid_unique` indexes; existing duplicate data can prevent their creation and
+must be reviewed before retrying.
+
+Monitoring writes upsert individual tags. Repeating a request or interleaving
+writers does not require a read-before-insert window. `clear()` invalidates the
+monitoring tags already loaded by that repository instance; other long-lived
+instances still follow the `TerminableRepository` lifecycle between requests.
+
+Exception documents are inserted first, then the family is reconciled to the
+greatest ObjectId. Cleanup only hides lower IDs and never makes an older document
+visible again. Concurrent successful writers converge on one visible family
+representative and do not lower its occurrence count. This is not a multi-document
+transaction: an interrupted writer between insert and reconciliation can leave
+extra visible records until a subsequent write reconciles that family. ObjectId
+ordering does not guarantee wall-clock append order across different processes
+within one second; the representative is defined by the same ordering used for
+pagination. Counts refer to the stored family, not a permanent count after data
+is pruned.
+
+### Repeating or resuming an SQL import
+
+```bash
+php artisan telescope-mongodb:migrate-from-sql --from=mysql --dry-run
+php artisan telescope-mongodb:migrate-from-sql --from=mysql --chunk=500
+```
+
+The command requires the source `telescope_entries` and `telescope_entries_tags`
+tables before it changes the destination. The source monitoring table remains
+optional. UUID/tag upserts use `$setOnInsert`: existing destination documents,
+including content changed after an earlier import, are preserved. Rerun the
+command after an interrupted import to add missing UUIDs/tags. Reported counts
+are source records processed, including UUIDs/tags already present; they are not
+counts of new inserts.
+
+`--dry-run` changes neither destination documents nor indexes, even when combined
+with `--truncate`. A normal `--truncate` explicitly removes destination entries
+and monitoring tags after preflight/index preparation; it is not a transaction
+across SQL and MongoDB. Back up the destination and pause competing writers if
+using that option. Missing source tables fail before truncation; later source
+content errors or backend failures can still interrupt the import. Prefer the
+non-truncating resumable path when preserving existing destination records.
 
 ## Testing
 
@@ -302,6 +354,20 @@ make shell       # drop into a bash shell inside the PHP container
 make mongo-shell # open a mongosh shell against the test database
 make clean       # tear everything down
 ```
+
+The regression suite uses MongoDB 7 and `pdo_sqlite` for its SQL source fixtures.
+With local PHP, run:
+
+```bash
+TELESCOPE_MONGODB_TEST_DSN=mongodb://127.0.0.1:27017 \
+TELESCOPE_MONGODB_TEST_DATABASE=telescope_mongodb_tests \
+vendor/bin/phpunit
+```
+
+Without `TELESCOPE_MONGODB_TEST_DSN`, integration cases are explicitly skipped;
+passing unit tests alone does not validate MongoDB behavior. CI supplies the DSN
+and a MongoDB service. The interleaving tests use real writes with a deterministic
+pause after the first bulk operation, avoiding timing-dependent sleeps.
 
 ### End-to-end Laravel playground
 
